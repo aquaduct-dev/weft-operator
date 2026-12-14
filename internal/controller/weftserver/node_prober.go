@@ -111,7 +111,7 @@ func (p *NodeProber) cleanupOrphanedServers(ctx context.Context) error {
 	}
 
 	for _, ws := range wsList.Items {
-		nodeName, ok := ws.Labels["weft.aquaduct.dev/node"]
+		nodeName, ok := ws.Labels[NodeLabel]
 		if !ok {
 			continue
 		}
@@ -299,7 +299,7 @@ func (p *NodeProber) processNode(ctx context.Context, node *corev1.Node) error {
 				Namespace: TargetNamespace,
 				Labels: map[string]string{
 					"weft.aquaduct.dev/auto-created": "true",
-					"weft.aquaduct.dev/node":         node.Name,
+					NodeLabel:                        node.Name,
 				},
 			},
 			Spec: weftv1alpha1.WeftServerSpec{

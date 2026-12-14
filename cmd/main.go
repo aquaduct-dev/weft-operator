@@ -158,11 +158,19 @@ func main() {
 	// WEFT_IMAGE runs everything the operator starts from weft: tunnel
 	// clients, servers, node probes and reflector proxies.
 	weftImage := envOr("WEFT_IMAGE", resource.DefaultWeftImage)
+	// NODE_PROBER_ENABLED=false stops the operator making a WeftServer for
+	// every node that answers ACME challenges, e.g. on clusters whose nodes'
+	// ports belong to other weft servers.
+	nodeProber := envOr("NODE_PROBER_ENABLED", "true") != "false"
+	if !nodeProber {
+		setupLog.Info("Node prober disabled")
+	}
 	if err := (&weftserver.WeftServerReconciler{
-		Client:    mgr.GetClient(),
-		Scheme:    mgr.GetScheme(),
-		Clientset: clientset,
-		WeftImage: weftImage,
+		Client:            mgr.GetClient(),
+		Scheme:            mgr.GetScheme(),
+		Clientset:         clientset,
+		WeftImage:         weftImage,
+		DisableNodeProber: !nodeProber,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "WeftServer")
 		os.Exit(1)

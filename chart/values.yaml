@@ -21,6 +21,14 @@ weftImage: ghcr.io/aquaduct-dev/weft:latest
 tunnelPool:
   replicas: 2
 
+# Node prober: runs `weft probe` on each node and makes a WeftServer
+# (node-<name>, pinned to that node) for every node with a public IP that can
+# answer ACME challenges on :80. Turn it off on clusters whose nodes' ports
+# already belong to other weft servers (aquaduct bastions), where a probe
+# that finds :80 answering would make a server that cannot bind.
+nodeProber:
+  enabled: true
+
 # Extra environment variables for the operator container, e.g.
 #   - name: AUTHZ_ENDPOINT   # where AquaductTaaS access tokens are exchanged
 #     value: https://authz.example.com

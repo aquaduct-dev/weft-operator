@@ -42,6 +42,7 @@ go_library(
 go_test(
     name = "weftserver_test",
     srcs = [
+        "affinity_test.go",
         "client_cache_test.go",
         "node_prober_test.go",
         "probed_ip_test.go",

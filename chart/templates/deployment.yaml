@@ -43,6 +43,9 @@ spec:
             # servers, node probes and reflector proxies.
             - name: WEFT_IMAGE
               value: "{{ .Values.weftImage }}"
+            # A WeftServer per node that can answer ACME challenges.
+            - name: NODE_PROBER_ENABLED
+              value: {{ .Values.nodeProber.enabled | quote }}
             # Per-WeftServer tunnel pools (0 = one Deployment per tunnel).
             - name: TUNNEL_POOL_REPLICAS
               value: {{ .Values.tunnelPool.replicas | quote }}
