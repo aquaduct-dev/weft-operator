@@ -16,3 +16,7 @@ defaultReflector:
 # One replica: the scenarios follow a single operator pod (its restarts,
 # metrics and lease). webhook.ha scales to two itself.
 replicaCount: 1
+# Per-tunnel Deployments: the restart check follows one of them, and tunnel
+# pools have their own test (//e2e/tunnels:pool_test).
+tunnelPool:
+  replicas: 0
