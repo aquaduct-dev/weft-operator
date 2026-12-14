@@ -1,9 +1,9 @@
 // Command tunnelse2e is the guest side of the tunnel e2e tests
-// (//e2e/tunnels:tunnels_test, :prober_test). It is one static binary with
+// (//e2e/tunnels:tunnels_test, :prober_test, :pool_test). It is one static binary with
 // three modes:
 //
 //   - (default) scenario: runs on the firecracker microVM next to k3s and
-//     drives the scenario named by --scenario ("tunnels" or "prober") through
+//     drives the scenario named by --scenario ("tunnels", "prober" or "pool") through
 //     e2ekit;
 //   - "echo": the in-cluster backend behind the tunnels: an HTTP server that
 //     answers with the request it received as JSON, a TCP echo and a UDP
@@ -33,5 +33,6 @@ func main() {
 	os.Exit(e2ekit.Main(e2ekit.Scenarios{
 		"tunnels": tunnelsSteps,
 		"prober":  proberSteps,
+		"pool":    poolSteps,
 	}))
 }

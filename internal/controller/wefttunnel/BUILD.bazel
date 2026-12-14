@@ -8,7 +8,13 @@ filegroup(
 
 go_library(
     name = "wefttunnel",
-    srcs = ["reconciler.go"],
+    srcs = [
+        "features.go",
+        "pool_reconciler.go",
+        "pool_resources.go",
+        "reconciler.go",
+        "targets.go",
+    ],
     importpath = "aquaduct.dev/weft-operator/internal/controller/wefttunnel",
     visibility = ["//visibility:public"],
     deps = [
@@ -16,11 +22,14 @@ go_library(
         "//internal/resource",
         "@io_k8s_api//apps/v1:apps",
         "@io_k8s_api//core/v1:core",
+        "@io_k8s_api//policy/v1:policy",
         "@io_k8s_apimachinery//pkg/api/errors",
         "@io_k8s_apimachinery//pkg/api/meta",
+        "@io_k8s_apimachinery//pkg/api/resource",
         "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
         "@io_k8s_apimachinery//pkg/runtime",
         "@io_k8s_apimachinery//pkg/types",
+        "@io_k8s_apimachinery//pkg/util/intstr",
         "@io_k8s_sigs_controller_runtime//:controller-runtime",
         "@io_k8s_sigs_controller_runtime//pkg/builder",
         "@io_k8s_sigs_controller_runtime//pkg/client",
@@ -35,6 +44,8 @@ go_library(
 go_test(
     name = "wefttunnel_test",
     srcs = [
+        "pool_reconciler_test.go",
+        "pool_resources_test.go",
         "reconciler_idempotency_test.go",
         "reconciler_status_test.go",
         "reconciler_test.go",
@@ -47,16 +58,17 @@ go_test(
         "//tools/envtest:kube-apiserver",
         "//tools/envtest:kubectl",
     ],
+    embed = [":wefttunnel"],
     env = {
         "KUBEBUILDER_ASSETS": "../../../$(rootpath //tools/envtest:etcd)/..",
     },
     deps = [
-        ":wefttunnel",
         "//api/v1alpha1",
         "@com_github_onsi_ginkgo_v2//:ginkgo",
         "@com_github_onsi_gomega//:gomega",
         "@io_k8s_api//apps/v1:apps",
         "@io_k8s_api//core/v1:core",
+        "@io_k8s_api//policy/v1:policy",
         "@io_k8s_apimachinery//pkg/api/errors",
         "@io_k8s_apimachinery//pkg/api/meta",
         "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",

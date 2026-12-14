@@ -21,7 +21,9 @@ import (
 	"context"
 	"flag"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -165,12 +167,34 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "controller", "WeftServer")
 		os.Exit(1)
 	}
+	// TUNNEL_POOL_REPLICAS > 0 carries each WeftServer's tunnels in one
+	// Deployment of that many `weft tunnel --config --replica` pods, spread
+	// over nodes, once the server supports replicas; 0 keeps one Deployment
+	// per tunnel.
+	var tunnelPool *wefttunnel.Pool
+	if n, err := strconv.Atoi(envOr("TUNNEL_POOL_REPLICAS", "0")); err != nil || n < 0 {
+		setupLog.Error(err, "TUNNEL_POOL_REPLICAS must be a non-negative integer")
+		os.Exit(1)
+	} else if n > 0 {
+		tunnelPool = &wefttunnel.Pool{Replicas: int32(n), Features: wefttunnel.NewHTTPFeatureChecker(5 * time.Minute)}
+		setupLog.Info("Tunnel pools enabled", "replicas", n)
+	}
 	if err := (&wefttunnel.WeftTunnelReconciler{
 		Client:    mgr.GetClient(),
 		Scheme:    mgr.GetScheme(),
 		WeftImage: weftImage,
+		Pool:      tunnelPool,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "WeftTunnel")
+		os.Exit(1)
+	}
+	if err := (&wefttunnel.TunnelPoolReconciler{
+		Client:    mgr.GetClient(),
+		Scheme:    mgr.GetScheme(),
+		WeftImage: weftImage,
+		Pool:      tunnelPool,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "TunnelPool")
 		os.Exit(1)
 	}
 	// AUTHZ_ENDPOINT overrides where the long-lived access token is exchanged

@@ -171,7 +171,7 @@ http_file(
 bazel_dep(name = "aquaduct_weft", version = "2025.11.14", dev_dependency = True)
 git_override(
     module_name = "aquaduct_weft",
-    commit = "319fb9a89394fa3ed36736b2350d21c57cd06ddb",
+    commit = "cedd0a663808f2730488cd740f29ed697728ac0a",
     remote = "https://github.com/aquaduct-dev/weft.git",
 )
 
