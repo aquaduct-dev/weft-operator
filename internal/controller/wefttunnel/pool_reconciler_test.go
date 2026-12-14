@@ -97,7 +97,9 @@ var _ = Describe("Tunnel pools", func() {
 		for _, t := range []struct{ name, src string }{{"web", "http://web:80"}, {"ssh", "tcp://metis.ssh.svc:22"}} {
 			Expect(k8sClient.Create(ctx, &weftv1alpha1.WeftTunnel{
 				ObjectMeta: metav1.ObjectMeta{Name: t.name, Namespace: ns},
-				Spec:       weftv1alpha1.WeftTunnelSpec{SrcURL: t.src, DstURL: "https://" + t.name + ".example"},
+				// Pinned to this spec's server: other specs leave servers in
+				// weft-system, which untargeted tunnels would also use.
+				Spec: weftv1alpha1.WeftTunnelSpec{SrcURL: t.src, DstURL: "https://" + t.name + ".example", TargetServers: []string{"edge"}},
 			})).To(Succeed())
 		}
 	})
@@ -157,7 +159,7 @@ var _ = Describe("Tunnel pools", func() {
 		Expect(legacyExists(ctx, "web")).To(BeFalse())
 		var wt weftv1alpha1.WeftTunnel
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "web", Namespace: ns}, &wt)).To(Succeed())
-		Expect(meta.IsStatusConditionTrue(wt.Status.Conditions, "Available")).To(BeTrue())
+		Expect(meta.IsStatusConditionTrue(wt.Status.Conditions, "Available")).To(BeTrue(), "conditions: %+v", wt.Status.Conditions)
 
 		By("following tunnel changes in the config, and stamping its hash on running pool pods")
 		podTemplate := dep.Spec.Template
