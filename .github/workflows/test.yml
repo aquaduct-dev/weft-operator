@@ -116,6 +116,17 @@ jobs:
           path: ~/.cache/fc-kernel
           key: fc-kernel-${{ runner.os }}-${{ hashFiles('MODULE.bazel') }}
 
+      - name: Fetch e2e dependencies
+        # busybox.net, where rules_firecracker gets the guest busybox, often
+        # times out from GitHub runners; retry the fetch rather than the job.
+        run: |
+          for attempt in 1 2 3 4 5; do
+            bazelisk fetch --config=kvm //e2e/... && exit 0
+            echo "fetch attempt $attempt failed; retrying in 20s"
+            sleep 20
+          done
+          exit 1
+
       - name: Test e2e
         # Two VMs at a time: each wants 4 GiB of guest RAM on a 16 GiB runner.
         run: |
