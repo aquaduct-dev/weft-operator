@@ -13,3 +13,7 @@ gatewayClass:
   create: true
 defaultReflector:
   enabled: false
+# The tunnels and prober scenarios cover per-tunnel Deployments; the pool
+# scenario turns the pool on (pool-values.yaml).
+tunnelPool:
+  replicas: 0

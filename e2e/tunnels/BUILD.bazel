@@ -51,6 +51,17 @@
 #     and its Deployment; the old TCP port stops listening.
 #   - gc.server-delete / gc.gateway-delete: owner-ref and finalizer chains.
 #
+# pool_test (pool_scenario.go): the operator with tunnelPool.replicas=2. A
+# TCP and an HTTP WeftTunnel to weft-system/main run in one two-replica
+# `weft tunnel --config` Deployment (Secret, PDB, no per-tunnel
+# Deployments). With TCP and HTTP probes running back to back: deleting a
+# pool pod, and SIGKILLing one replica's process, each lose at most two
+# in-flight probes and none after the server has failed over (disruptions
+# start only once both replicas report both tunnels registered). Deleting a
+# WeftTunnel reaches both running replicas within 45s (the operator stamps
+# the config hash on the pods so the kubelet refreshes the Secret volume)
+# without restarting them.
+#
 # prober_test (prober_scenario.go): the NodeProber success path, in its own
 # VM because an auto-created weft-system server becomes a target of every
 # tunnel with empty targetServers. The node gets 198.51.100.10 on lo and a
@@ -71,6 +82,7 @@ go_library(
         "backends.go",
         "kube.go",
         "main.go",
+        "pool_scenario.go",
         "prober_scenario.go",
         "tunnels_scenario.go",
     ],
@@ -82,6 +94,7 @@ go_library(
         "@io_k8s_api//apps/v1:apps",
         "@io_k8s_api//batch/v1:batch",
         "@io_k8s_api//core/v1:core",
+        "@io_k8s_api//policy/v1:policy",
         "@io_k8s_apimachinery//pkg/api/errors",
         "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
         "@io_k8s_apimachinery//pkg/types",
@@ -132,6 +145,35 @@ weft_e2e_test(
         "00-namespaces.yaml": "00-namespaces.yaml",
     },
     scenario = "tunnels",
+    test_binary = ":tunnelse2e",
+)
+
+# The same chart with the tunnel pool on.
+helm_template(
+    name = "operator_manifest_pool",
+    chart = "//chart:weft_operator",
+    opts = [
+        "--namespace=weft-system",
+        "--name-template=weft-operator",
+    ],
+    values = [
+        "e2e-values.yaml",
+        "pool-values.yaml",
+    ],
+)
+
+weft_e2e_test(
+    name = "pool_test",
+    extra_files = {
+        ":operator_manifest_pool": "/etc/e2e/weft-operator.yaml",
+    },
+    extra_images = {
+        ":self_tar": "self.tar",
+    },
+    extra_manifests = {
+        "00-namespaces.yaml": "00-namespaces.yaml",
+    },
+    scenario = "pool",
     test_binary = ":tunnelse2e",
 )
 

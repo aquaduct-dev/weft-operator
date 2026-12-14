@@ -1,0 +1,4 @@
+# Overlay on e2e-values.yaml for //e2e/tunnels:pool_test: tunnels to a
+# server with the "replica" feature run in a two-replica pool.
+tunnelPool:
+  replicas: 2

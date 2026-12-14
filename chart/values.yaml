@@ -13,6 +13,14 @@ image:
 # probes and WeftLocalDNSReflector proxies (needs `weft proxy --tls-cert`).
 weftImage: ghcr.io/aquaduct-dev/weft:latest
 
+# Tunnel pools: each WeftServer's tunnels run in one Deployment of this many
+# `weft tunnel --config --replica` pods, never two on one node while another
+# node is free, so a node or pod going away leaves every route served. Used
+# only for servers whose /version lists the "replica" feature; other servers
+# keep one single-replica Deployment per tunnel. 0 turns pools off.
+tunnelPool:
+  replicas: 2
+
 # Extra environment variables for the operator container, e.g.
 #   - name: AUTHZ_ENDPOINT   # where AquaductTaaS access tokens are exchanged
 #     value: https://authz.example.com

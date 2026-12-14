@@ -113,6 +113,30 @@ This CRD is used to represent a tunnel. It is used to control multiple `Deployme
 
 The command for the deployment is `weft tunnel --tunnel-name=<tunnel-name> <weft://server-address> <src_url> <dst_url>`.
 
+#### Tunnel pools
+
+With `tunnelPool.replicas` set (the chart's default is 2), the tunnels to a
+`WeftServer` whose `/version` lists the `replica` feature do not get a
+Deployment each. Instead one Deployment, `weft-tunnels-<server>` in the
+server's namespace, runs `weft tunnel --config` with every tunnel of that
+server marked `replica`:
+
+ - The config is the Secret `weft-tunnels-<server>` (`tunnels.json`). Bare
+   Service hosts in `srcURL` are qualified with the tunnel's namespace, since
+   the pool runs in the server's.
+ - The replicas spread across nodes (topology spread on the hostname, max
+   skew 1). A PDB keeps one available, and rolling updates start a new pod
+   before an old one goes. The server load-balances each tunnel over every
+   replica and fails over when one deregisters or goes silent.
+ - A tunnel change rewrites the Secret, and the operator stamps the config
+   hash on the running pods, so the kubelet refreshes the volume within
+   seconds. The pods apply it without restarting.
+ - Per-tunnel Deployments are kept until the pool has had a ready replica
+   (annotation `weft.aquaduct.dev/pool-serving`), then pruned. If the server
+   later reports no `replica` support, the pool is deleted and per-tunnel
+   Deployments come back. If the server cannot be asked, nothing changes.
+ - `WeftTunnel` status reads `Available` from the pool's ready replicas.
+
 #### Example
 
 ```yaml
@@ -258,6 +282,7 @@ provide the preloaded images and the `weft_e2e_test` macro.
 | Test | Covers |
 |---|---|
 | `//e2e/tunnels:tunnels_test` | Internal WeftServers (PVC, ports, status from a real server), Gateway/HTTPRoute/TCPRoute/UDPRoute to WeftTunnels to traffic through real weft, header filters and paths, Tx/Rx, prune and GC, no connection leak to the server |
+| `//e2e/tunnels:pool_test` | tunnel pools: one two-replica `weft tunnel --config` Deployment per server with its Secret and PDB, no requests lost while a pool pod is deleted or SIGKILLed, config changes applied live |
 | `//e2e/tunnels:prober_test` | node probe Job and the auto-created node WeftServer |
 | `//e2e/aquaduct:aquaduct_test` | AquaductTaaS, DNSRecord and Gateway AutoDNS against an in-cluster fake aquaduct.dev (token exchange, sync, prune, foreign domains, deletion order) |
 | `//e2e/trust:webhook_test` | the trust-injection webhook: configuration, mounts, exclusions, opt-outs, dry runs, failurePolicy Ignore, restarts |

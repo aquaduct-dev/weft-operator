@@ -43,6 +43,9 @@ spec:
             # servers, node probes and reflector proxies.
             - name: WEFT_IMAGE
               value: "{{ .Values.weftImage }}"
+            # Per-WeftServer tunnel pools (0 = one Deployment per tunnel).
+            - name: TUNNEL_POOL_REPLICAS
+              value: {{ .Values.tunnelPool.replicas | quote }}
             # The operator-managed cluster-default WeftLocalDNSReflector.
             - name: DEFAULT_REFLECTOR_ENABLED
               value: {{ .Values.defaultReflector.enabled | quote }}

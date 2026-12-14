@@ -276,7 +276,7 @@ func logPods(ctx context.Context, k *e2ekit.Kit, ns string, logf func(string, ..
 	}
 	for _, p := range pods.Items {
 		logf("pod %s/%s %s %s", p.Namespace, p.Name, p.Status.Phase, e2ekit.ContainerState(&p))
-		if strings.HasPrefix(p.Name, "tunnel-") || strings.Contains(p.Name, "-server-") || strings.HasPrefix(p.Name, "weft-probe-") || strings.HasPrefix(p.Name, "echo-") {
+		if strings.HasPrefix(p.Name, "tunnel-") || strings.HasPrefix(p.Name, "weft-tunnels-") || strings.Contains(p.Name, "-server-") || strings.HasPrefix(p.Name, "weft-probe-") || strings.HasPrefix(p.Name, "echo-") {
 			logs, _ := k.PodLogs(ctx, p.Namespace, p.Name, "", false)
 			logf("--- logs %s/%s (tail):\n%s", p.Namespace, p.Name, e2ekit.Tail(logs, 25))
 		}

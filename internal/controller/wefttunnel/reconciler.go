@@ -20,7 +20,6 @@ import (
 	"aquaduct.dev/weft-operator/internal/resource"
 	"context"
 	"fmt"
-	"slices"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 
@@ -49,6 +48,9 @@ type WeftTunnelReconciler struct {
 	// WeftImage runs the tunnel clients; empty means
 	// resource.DefaultWeftImage.
 	WeftImage string
+	// Pool, when enabled, lets servers' tunnel pools carry tunnels instead
+	// of per-tunnel Deployments (see pool_reconciler.go).
+	Pool *Pool
 }
 
 //+kubebuilder:rbac:groups=weft.aquaduct.dev,resources=wefttunnels,verbs=get;list;watch;create;update;patch;delete
@@ -73,55 +75,39 @@ func (r *WeftTunnelReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	var reconcileErr error
+	// pooled lists the target servers whose tunnel pools carry this tunnel.
+	var pooled []weftv1alpha1.WeftServer
 	defer func() {
-		if err := r.updateStatus(ctx, &weftTunnel, reconcileErr); err != nil {
+		if err := r.updateStatus(ctx, &weftTunnel, pooled, reconcileErr); err != nil {
 			log.Error(err, "Failed to update WeftTunnel status")
 		}
 	}()
 
 	// Identify target WeftServers
-	var targetServers []weftv1alpha1.WeftServer
-	if len(weftTunnel.Spec.TargetServers) == 0 {
-		// Connect to all servers in the namespace
-		var serverList weftv1alpha1.WeftServerList
-		if err := r.List(ctx, &serverList, client.InNamespace(req.Namespace)); err != nil {
-			log.Error(err, "Failed to list WeftServers")
-			reconcileErr = err
-			return ctrl.Result{}, err
-		}
-		targetServers = append(targetServers, serverList.Items...)
-
-		// Also connect to servers in weft-system
-		if req.Namespace != "weft-system" {
-			var sysServerList weftv1alpha1.WeftServerList
-			if err := r.List(ctx, &sysServerList, client.InNamespace("weft-system")); err != nil {
-				log.Error(err, "Failed to list system WeftServers")
-				reconcileErr = err
-				return ctrl.Result{}, err
-			}
-			targetServers = append(targetServers, sysServerList.Items...)
-		}
-	} else {
-		// Connect to specified servers
-		for _, name := range weftTunnel.Spec.TargetServers {
-			var srv weftv1alpha1.WeftServer
-			if err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: req.Namespace}, &srv); err != nil {
-				if errors.IsNotFound(err) {
-					log.Info("Target WeftServer not found, skipping", "name", name)
-					continue
-				}
-				log.Error(err, "Failed to get target WeftServer", "name", name)
-				reconcileErr = err
-				return ctrl.Result{}, err
-			}
-			targetServers = append(targetServers, srv)
-		}
+	targetServers, err := resolveTargets(ctx, r.Client, &weftTunnel)
+	if err != nil {
+		log.Error(err, "Failed to resolve target WeftServers")
+		reconcileErr = err
+		return ctrl.Result{}, err
 	}
 
 	// Track expected deployments to prune others later
 	expectedDeployments := make(map[string]bool)
 
+	pooled = nil
 	for _, srv := range targetServers {
+		// A server whose tunnel pool is serving carries this tunnel there;
+		// leaving its Deployment out of expectedDeployments prunes it.
+		serving, err := r.poolServing(ctx, &srv)
+		if err != nil {
+			reconcileErr = err
+			return ctrl.Result{}, err
+		}
+		if serving {
+			pooled = append(pooled, srv)
+			continue
+		}
+
 		targetURL, err := r.constructTargetURL(&srv)
 		if err != nil {
 			log.Error(err, "Failed to construct target URL", "server", srv.Name)
@@ -223,7 +209,23 @@ func (r *WeftTunnelReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	return ctrl.Result{}, nil
 }
 
-func (r *WeftTunnelReconciler) updateStatus(ctx context.Context, weftTunnel *weftv1alpha1.WeftTunnel, reconcileErr error) error {
+// poolServing reports whether srv's tunnel pool has taken over its tunnels.
+func (r *WeftTunnelReconciler) poolServing(ctx context.Context, srv *weftv1alpha1.WeftServer) (bool, error) {
+	if !r.Pool.Enabled() {
+		return false, nil
+	}
+	var dep appsv1.Deployment
+	err := r.Get(ctx, types.NamespacedName{Name: PoolName(srv.Name), Namespace: srv.Namespace}, &dep)
+	if errors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return dep.Annotations[PoolServingAnnotation] == "true", nil
+}
+
+func (r *WeftTunnelReconciler) updateStatus(ctx context.Context, weftTunnel *weftv1alpha1.WeftTunnel, pooled []weftv1alpha1.WeftServer, reconcileErr error) error {
 	// Re-calculate readiness based on deployments
 	// Note: This is a bit redundant with the check in the loop, but safer because
 	// the loop logic above depends on the CreateOrUpdate return which might not be fully up-to-date regarding Status
@@ -239,7 +241,7 @@ func (r *WeftTunnelReconciler) updateStatus(ctx context.Context, weftTunnel *wef
 	}
 
 	allReady := true
-	if len(depList.Items) == 0 {
+	if len(depList.Items) == 0 && len(pooled) == 0 {
 		// No deployments yet?
 		allReady = false
 	}
@@ -247,6 +249,12 @@ func (r *WeftTunnelReconciler) updateStatus(ctx context.Context, weftTunnel *wef
 		if d.Status.ReadyReplicas == 0 {
 			allReady = false
 			break
+		}
+	}
+	for _, srv := range pooled {
+		var pool appsv1.Deployment
+		if err := r.Get(ctx, types.NamespacedName{Name: PoolName(srv.Name), Namespace: srv.Namespace}, &pool); err != nil || pool.Status.ReadyReplicas == 0 {
+			allReady = false
 		}
 	}
 
@@ -304,6 +312,14 @@ func (r *WeftTunnelReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&weftv1alpha1.WeftTunnel{}).
 		Owns(&appsv1.Deployment{}).
+		// A pool starting or stopping to serve moves its server's tunnels.
+		Watches(
+			&appsv1.Deployment{},
+			handler.EnqueueRequestsFromMapFunc(r.findTunnelsForPool),
+			builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
+				return o.GetLabels()["app"] == PoolAppLabel
+			})),
+		).
 		Watches(
 			&weftv1alpha1.WeftServer{},
 			handler.EnqueueRequestsFromMapFunc(r.findTunnelsForServer),
@@ -313,6 +329,16 @@ func (r *WeftTunnelReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
 		).
 		Complete(r)
+}
+
+// findTunnelsForPool maps a pool Deployment to the tunnels of its server.
+func (r *WeftTunnelReconciler) findTunnelsForPool(ctx context.Context, obj client.Object) []reconcile.Request {
+	var srv weftv1alpha1.WeftServer
+	key := types.NamespacedName{Name: obj.GetLabels()[PoolServerLabel], Namespace: obj.GetNamespace()}
+	if err := r.Get(ctx, key, &srv); err != nil {
+		return nil
+	}
+	return r.findTunnelsForServer(ctx, &srv)
 }
 
 // findTunnelsForServer returns a list of requests for WeftTunnels that
@@ -341,13 +367,8 @@ func (r *WeftTunnelReconciler) findTunnelsForServer(ctx context.Context, obj cli
 
 	var requests []reconcile.Request
 	for _, tunnel := range tunnelList.Items {
-		if len(tunnel.Spec.TargetServers) > 0 {
-			if tunnel.Namespace != server.Namespace {
-				continue
-			}
-			if !slices.Contains(tunnel.Spec.TargetServers, server.Name) {
-				continue
-			}
+		if !tunnelTargetsServer(&tunnel, server) {
+			continue
 		}
 		requests = append(requests, reconcile.Request{
 			NamespacedName: types.NamespacedName{
