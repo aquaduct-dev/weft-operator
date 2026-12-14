@@ -80,6 +80,9 @@ type WeftServerReconciler struct {
 	// WeftImage runs the server and the node probes; empty means
 	// resource.DefaultWeftImage.
 	WeftImage string
+	// DisableNodeProber skips the NodeProber, which otherwise makes a
+	// WeftServer for every node that can answer ACME challenges.
+	DisableNodeProber bool
 
 	// weftClients keeps one logged-in client per connection string. Each
 	// weft client owns its own http.Transport, which keeps its keep-alive
@@ -284,22 +287,7 @@ func (r *WeftServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 				dep.Spec.Strategy.Type = appsv1.RecreateDeploymentStrategyType
 				dep.Spec.Template.ObjectMeta.Labels = labels
 				dep.Spec.Template.Spec.HostNetwork = true
-				dep.Spec.Template.Spec.Affinity = &corev1.Affinity{
-					NodeAffinity: &corev1.NodeAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{
-							{
-								MatchExpressions: []corev1.NodeSelectorRequirement{
-									{
-										Key:      "node.kubernetes.io/role",
-										Operator: corev1.NodeSelectorOpNotIn,
-										Values:   []string{"autoscaler-node"},
-									},
-								},
-							},
-						},
-						},
-					},
-				}
+				dep.Spec.Template.Spec.Affinity = serverAffinity(&weftServer)
 				dep.Spec.Template.Spec.Volumes = []corev1.Volume{
 					{
 						Name: "certs",
@@ -338,23 +326,7 @@ func (r *WeftServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 				dep.Spec.Replicas = int32Ptr(1)
 				dep.Spec.Template.ObjectMeta.Labels = labels
 				dep.Spec.Template.Spec.HostNetwork = true
-				dep.Spec.Template.Spec.Affinity = &corev1.Affinity{
-					NodeAffinity: &corev1.NodeAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
-							NodeSelectorTerms: []corev1.NodeSelectorTerm{
-								{
-									MatchExpressions: []corev1.NodeSelectorRequirement{
-										{
-											Key:      "node.kubernetes.io/role",
-											Operator: corev1.NodeSelectorOpNotIn,
-											Values:   []string{"autoscaler-node"},
-										},
-									},
-								},
-							},
-						},
-					},
-				}
+				dep.Spec.Template.Spec.Affinity = serverAffinity(&weftServer)
 				dep.Spec.Template.Spec.Volumes = []corev1.Volume{
 					{
 						Name: "certs",
@@ -589,14 +561,44 @@ func (r *WeftServerReconciler) commitStatus(ctx context.Context, weftServer *wef
 	return r.Status().Update(ctx, weftServer)
 }
 
+// NodeLabel names the node a node prober's WeftServer was made for. Its
+// connection string is that node's public IP.
+const NodeLabel = "weft.aquaduct.dev/node"
+
+// serverAffinity keeps weft servers off autoscaler nodes. A server made for
+// one node (NodeLabel) must run on that node: its clients dial that node's
+// IP, and on any other node its hostNetwork ports clash with whatever
+// listens there (another node's server, a bastion).
+func serverAffinity(ws *weftv1alpha1.WeftServer) *corev1.Affinity {
+	exprs := []corev1.NodeSelectorRequirement{{
+		Key:      "node.kubernetes.io/role",
+		Operator: corev1.NodeSelectorOpNotIn,
+		Values:   []string{"autoscaler-node"},
+	}}
+	if node := ws.Labels[NodeLabel]; node != "" {
+		exprs = append(exprs, corev1.NodeSelectorRequirement{
+			Key:      corev1.LabelHostname,
+			Operator: corev1.NodeSelectorOpIn,
+			Values:   []string{node},
+		})
+	}
+	return &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+		RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+			NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: exprs}},
+		},
+	}}
+}
+
 func int32Ptr(i int32) *int32 {
 	return &i
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *WeftServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if err := mgr.Add(&NodeProber{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), Clientset: r.Clientset, WeftImage: r.WeftImage}); err != nil {
-		return err
+	if !r.DisableNodeProber {
+		if err := mgr.Add(&NodeProber{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), Clientset: r.Clientset, WeftImage: r.WeftImage}); err != nil {
+			return err
+		}
 	}
 
 	// GenerationChangedPredicate keeps our own status writes from

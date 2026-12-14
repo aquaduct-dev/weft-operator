@@ -83,6 +83,10 @@ This reconciler must also periodically (every 3h) run `weft probe` on each node 
 
 If a node is internet-routable, the reconciler should automatically create a `WeftServer` on it with a random 10-character connection secret.
 
+That `WeftServer` is labelled `weft.aquaduct.dev/node: <node>`, and its Deployment is pinned to that node: its connection string is the node's IP, and on another node its hostNetwork ports would clash with whatever listens there.
+
+The probe only checks that `:80` answers like an ACME responder. On a node whose ports already belong to another weft server (an aquaduct bastion, say), it passes, but the new server cannot bind. Turn the prober off on such clusters with `nodeProber.enabled: false` (`NODE_PROBER_ENABLED=false`).
+
 #### Example
 
 ```yaml
