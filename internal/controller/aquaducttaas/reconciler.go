@@ -30,9 +30,14 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	weftv1alpha1 "aquaduct.dev/weft-operator/api/v1alpha1"
 )
@@ -155,10 +160,13 @@ func (r *AquaductTaaSReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	bastions := make([]weftv1alpha1.BastionInfo, 0, len(servers))
 	for _, s := range servers {
 		bastions = append(bastions, weftv1alpha1.BastionInfo{
-			ID:        s.ID,
-			Name:      s.Name,
-			IP:        s.IP,
-			Suspended: s.Suspended,
+			ID:           s.ID,
+			Name:         s.Name,
+			IP:           s.IP,
+			IPv6:         s.IPv6,
+			Location:     s.Location,
+			ClusterLabel: s.ClusterLabel,
+			Suspended:    s.Suspended,
 		})
 	}
 	sort.Slice(bastions, func(i, j int) bool { return bastions[i].ID < bastions[j].ID })
@@ -255,6 +263,13 @@ func (r *AquaductTaaSReconciler) syncWeftServers(ctx context.Context, taas *weft
 		// that the WeftServer reconciler and tunnel pods can't dial. The
 		// bastion still surfaces on AquaductTaaS.status.bastions for
 		// downstream reconcilers (DNSRecord already filters the same way).
+		// In-cluster bastions already run inside a cluster as Internal
+		// WeftServers; never mirror them as External WeftServers (nor suspend
+		// them on AquaductTaaS deletion). They still appear in
+		// AquaductTaaS.status.bastions for DNSRecord fan-out and targeting.
+		if s.Location == BastionLocationInCluster {
+			continue
+		}
 		if s.Suspended || s.IP == "" {
 			continue
 		}
@@ -543,10 +558,69 @@ func (r *AquaductTaaSReconciler) failure(ctx context.Context, taas *weftv1alpha1
 	return ctrl.Result{RequeueAfter: errorRetry}, nil
 }
 
+// inClusterRegistrationChanged fires only when an Internal WeftServer's
+// registered bastion identity or IP changes, avoiding wakeups on periodic
+// tunnel byte-counter refreshes.
+func inClusterRegistrationChanged() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			ws, ok := e.Object.(*weftv1alpha1.WeftServer)
+			return ok && ws.Spec.Location != weftv1alpha1.WeftServerLocationExternal && ws.Status.BastionID != ""
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldWS, ok1 := e.ObjectOld.(*weftv1alpha1.WeftServer)
+			newWS, ok2 := e.ObjectNew.(*weftv1alpha1.WeftServer)
+			if !ok1 || !ok2 || newWS.Spec.Location == weftv1alpha1.WeftServerLocationExternal {
+				return false
+			}
+			return oldWS.Status.BastionID != newWS.Status.BastionID ||
+				oldWS.Status.RegisteredIP != newWS.Status.RegisteredIP ||
+				oldWS.Status.RegisteredIPv6 != newWS.Status.RegisteredIPv6
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			ws, ok := e.Object.(*weftv1alpha1.WeftServer)
+			return ok && ws.Spec.Location != weftv1alpha1.WeftServerLocationExternal && ws.Status.BastionID != ""
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+func (r *AquaductTaaSReconciler) findTaaSForInternalWeftServer(ctx context.Context, obj client.Object) []reconcile.Request {
+	ws, ok := obj.(*weftv1alpha1.WeftServer)
+	if !ok {
+		return nil
+	}
+	if ws.Spec.AquaductTaaSRef != nil && ws.Spec.AquaductTaaSRef.Name != "" {
+		return []reconcile.Request{{NamespacedName: types.NamespacedName{
+			Namespace: ws.Namespace,
+			Name:      ws.Spec.AquaductTaaSRef.Name,
+		}}}
+	}
+	var list weftv1alpha1.AquaductTaaSList
+	if err := r.List(ctx, &list, client.InNamespace(ws.Namespace)); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range list.Items {
+		if list.Items[i].Spec.RegisterInternalServers {
+			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{
+				Namespace: list.Items[i].Namespace,
+				Name:      list.Items[i].Name,
+			}})
+		}
+	}
+	return reqs
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *AquaductTaaSReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&weftv1alpha1.AquaductTaaS{}).
 		Owns(&weftv1alpha1.WeftServer{}).
+		Watches(
+			&weftv1alpha1.WeftServer{},
+			handler.EnqueueRequestsFromMapFunc(r.findTaaSForInternalWeftServer),
+			builder.WithPredicates(inClusterRegistrationChanged()),
+		).
 		Complete(r)
 }

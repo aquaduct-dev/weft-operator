@@ -73,6 +73,16 @@ type ExternalServer struct {
 	// targets) don't have to parse the connection URL.
 	IP string
 
+	// IPv6 is the bastion's optional externally-routable IPv6 address.
+	IPv6 string
+
+	// Location distinguishes "hosted" from "incluster" bastions. Empty is
+	// treated as hosted for backwards compatibility.
+	Location string
+
+	// ClusterLabel optionally identifies the cluster for an incluster bastion.
+	ClusterLabel string
+
 	// ConnectionString is weft://<connection_secret>@<ip>:<port>, ready to
 	// drop straight into WeftServer.Spec.ConnectionString.
 	ConnectionString string
@@ -187,6 +197,9 @@ type apiBastion struct {
 	ID               string `json:"id"`
 	Name             string `json:"name"`
 	IP               string `json:"ip"`
+	IPv6             string `json:"ipv6,omitempty"`
+	Location         string `json:"location,omitempty"`
+	ClusterLabel     string `json:"cluster_label,omitempty"`
 	ConnectionSecret string `json:"connection_secret"`
 	Suspended        bool   `json:"suspended"`
 }
@@ -334,11 +347,18 @@ func (c *HTTPAPIClient) ListExternalServers(ctx context.Context, token string) (
 
 	out := make([]ExternalServer, 0, len(bastions))
 	for _, b := range bastions {
+		connStr := ""
+		if b.Location != BastionLocationInCluster && b.ConnectionSecret != "" {
+			connStr = fmt.Sprintf("weft://%s@%s:%d", b.ConnectionSecret, b.IP, defaultBastionPort)
+		}
 		out = append(out, ExternalServer{
 			ID:               b.ID,
 			Name:             b.Name,
 			IP:               b.IP,
-			ConnectionString: fmt.Sprintf("weft://%s@%s:%d", b.ConnectionSecret, b.IP, defaultBastionPort),
+			IPv6:             b.IPv6,
+			Location:         b.Location,
+			ClusterLabel:     b.ClusterLabel,
+			ConnectionString: connStr,
 			Suspended:        b.Suspended,
 		})
 	}

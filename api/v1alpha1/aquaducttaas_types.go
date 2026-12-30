@@ -40,6 +40,16 @@ type AquaductTaaSSpec struct {
 	// APIEndpoint optionally overrides the aquaduct.dev API base URL; requests
 	// go to <apiEndpoint>/api/.... Defaults to https://aquaduct.dev when empty.
 	APIEndpoint string `json:"apiEndpoint,omitempty"`
+
+	// RegisterInternalServers, when true, causes Internal WeftServer objects
+	// in the same namespace (that do not specify an explicit aquaductTaaSRef)
+	// to automatically register and heartbeat their public IP with
+	// aquaduct.dev using this AquaductTaaS.
+	RegisterInternalServers bool `json:"registerInternalServers,omitempty"`
+
+	// ClusterLabel optionally identifies this cluster when registering
+	// in-cluster bastions with aquaduct.dev.
+	ClusterLabel string `json:"clusterLabel,omitempty"`
 }
 
 // BastionInfo is a snapshot of one of the caller's bastions as
@@ -61,6 +71,18 @@ type BastionInfo struct {
 	// expected A-record value when this bastion is part of a domain's
 	// fan-out set.
 	IP string `json:"ip,omitempty"`
+
+	// IPv6 is the bastion's optional externally-routable IPv6 address.
+	IPv6 string `json:"ipv6,omitempty"`
+
+	// Location distinguishes cloud-hosted bastions ("hosted") from
+	// self-hosted in-cluster bastions ("incluster"). Empty defaults to
+	// hosted for backwards compatibility.
+	Location string `json:"location,omitempty"`
+
+	// ClusterLabel optionally identifies which cluster an in-cluster
+	// bastion belongs to.
+	ClusterLabel string `json:"clusterLabel,omitempty"`
 
 	// Suspended indicates the bastion isn't currently routing traffic.
 	// Suspended bastions are excluded from "fan out to all" defaults

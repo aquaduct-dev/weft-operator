@@ -11,6 +11,7 @@ go_library(
     srcs = [
         "client.go",
         "domain.go",
+        "incluster.go",
         "reconciler.go",
     ],
     importpath = "aquaduct.dev/weft-operator/internal/controller/aquaducttaas",
@@ -25,9 +26,14 @@ go_library(
         "@io_k8s_apimachinery//pkg/runtime",
         "@io_k8s_apimachinery//pkg/types",
         "@io_k8s_sigs_controller_runtime//:controller-runtime",
+        "@io_k8s_sigs_controller_runtime//pkg/builder",
         "@io_k8s_sigs_controller_runtime//pkg/client",
         "@io_k8s_sigs_controller_runtime//pkg/controller/controllerutil",
+        "@io_k8s_sigs_controller_runtime//pkg/event",
+        "@io_k8s_sigs_controller_runtime//pkg/handler",
         "@io_k8s_sigs_controller_runtime//pkg/log",
+        "@io_k8s_sigs_controller_runtime//pkg/predicate",
+        "@io_k8s_sigs_controller_runtime//pkg/reconcile",
     ],
 )
 
@@ -36,6 +42,7 @@ go_test(
     srcs = [
         "client_test.go",
         "endpoint_test.go",
+        "incluster_test.go",
         "reconciler_test.go",
         "suite_test.go",
     ],

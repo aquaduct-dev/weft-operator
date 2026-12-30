@@ -908,3 +908,181 @@ func (w *countingStatusWriter) Update(ctx context.Context, obj client.Object, op
 	*w.writes++
 	return w.SubResourceWriter.Update(ctx, obj, opts...)
 }
+
+var _ = Describe("DNSRecord targeting in-cluster bastions", func() {
+	It("targets an in-cluster bastion explicitly by bastionID and converges across IP rotation", func() {
+		ctx := context.Background()
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "dr-ic-"}}
+		Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "taas-tok", Namespace: ns.Name},
+			Data:       map[string][]byte{"token": []byte("tok-ic")},
+		}
+		Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+
+		taas := &weftv1alpha1.AquaductTaaS{
+			ObjectMeta: metav1.ObjectMeta{Name: "my-taas", Namespace: ns.Name},
+			Spec: weftv1alpha1.AquaductTaaSSpec{
+				AccessTokenSecretRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: secret.Name},
+					Key:                  "token",
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, taas)).To(Succeed())
+
+		now := metav1.Now()
+		taas.Status.LastSyncTime = &now
+		taas.Status.Bastions = []weftv1alpha1.BastionInfo{
+			{ID: "hosted-1", Name: "eu-1", IP: "5.78.28.244", Location: aquaducttaas.BastionLocationHosted},
+			{ID: "ic-1", Name: "lab0-edge", IP: "203.0.113.10", Location: aquaducttaas.BastionLocationInCluster, ClusterLabel: "lab0"},
+		}
+		Expect(k8sClient.Status().Update(ctx, taas)).To(Succeed())
+
+		dr := &weftv1alpha1.DNSRecord{
+			ObjectMeta: metav1.ObjectMeta{Name: "home-app", Namespace: ns.Name},
+			Spec: weftv1alpha1.DNSRecordSpec{
+				DomainName:       "home.example.com",
+				AquaductTaaSRef:  corev1.LocalObjectReference{Name: taas.Name},
+				TargetBastionIDs: []string{"ic-1"},
+			},
+		}
+		Expect(k8sClient.Create(ctx, dr)).To(Succeed())
+
+		resolvedIP := "203.0.113.10"
+		api := &mockDomainClient{
+			GetFn: func(_ context.Context, _, name string) (*aquaducttaas.Domain, error) {
+				return nil, aquaducttaas.ErrDomainNotFound
+			},
+			PutFn: func(_ context.Context, _, name string, bastionIDs *[]string) (*aquaducttaas.Domain, error) {
+				return &aquaducttaas.Domain{
+					ID:         "42",
+					Name:       name,
+					BastionIDs: *bastionIDs,
+					IPs:        []string{resolvedIP},
+				}, nil
+			},
+			PatchFn: func(_ context.Context, _, name string, bastionIDs *[]string) (*aquaducttaas.Domain, error) {
+				return &aquaducttaas.Domain{
+					ID:         "42",
+					Name:       name,
+					BastionIDs: *bastionIDs,
+					IPs:        []string{resolvedIP},
+				}, nil
+			},
+			LookupFn: func(_ context.Context, _, _ string) ([]string, error) {
+				return []string{resolvedIP}, nil
+			},
+		}
+		r := &dnsrecord.DNSRecordReconciler{
+			Client:    k8sClient,
+			Scheme:    k8sClient.Scheme(),
+			APIClient: api,
+		}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Name: dr.Name, Namespace: ns.Name}}
+
+		// Pass 1 stamps finalizer, pass 2 registers and resolves.
+		_, err := r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(api.LastBastionIDs).NotTo(BeNil())
+		Expect(*api.LastBastionIDs).To(Equal([]string{"ic-1"}))
+
+		var got weftv1alpha1.DNSRecord
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &got)).To(Succeed())
+		Expect(got.Status.ExpectedIPs).To(Equal([]string{"203.0.113.10"}))
+		Expect(got.Status.ResolvedIPs).To(Equal([]string{"203.0.113.10"}))
+		Expect(got.Status.AppliedBastionIDs).To(Equal([]string{"ic-1"}))
+
+		// Simulate in-cluster DDNS IP rotation reflected on AquaductTaaS.status.bastions.
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: taas.Name, Namespace: ns.Name}, taas)).To(Succeed())
+		taas.Status.Bastions[1].IP = "198.51.100.55"
+		Expect(k8sClient.Status().Update(ctx, taas)).To(Succeed())
+		resolvedIP = "198.51.100.55"
+		api.GetFn = func(_ context.Context, _, name string) (*aquaducttaas.Domain, error) {
+			return &aquaducttaas.Domain{ID: "42", Name: name, BastionIDs: []string{"ic-1"}}, nil
+		}
+
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &got)).To(Succeed())
+		Expect(got.Status.ExpectedIPs).To(Equal([]string{"198.51.100.55"}))
+		Expect(got.Status.ResolvedIPs).To(Equal([]string{"198.51.100.55"}))
+	})
+
+	It("fans out across both hosted and in-cluster bastions when targetBastionIDs is empty", func() {
+		ctx := context.Background()
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "dr-mix-"}}
+		Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "taas-tok", Namespace: ns.Name},
+			Data:       map[string][]byte{"token": []byte("tok-mix")},
+		}
+		Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+
+		taas := &weftv1alpha1.AquaductTaaS{
+			ObjectMeta: metav1.ObjectMeta{Name: "my-taas", Namespace: ns.Name},
+			Spec: weftv1alpha1.AquaductTaaSSpec{
+				AccessTokenSecretRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: secret.Name},
+					Key:                  "token",
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, taas)).To(Succeed())
+
+		now := metav1.Now()
+		taas.Status.LastSyncTime = &now
+		taas.Status.Bastions = []weftv1alpha1.BastionInfo{
+			{ID: "hosted-1", Name: "eu-1", IP: "5.78.28.244", Location: aquaducttaas.BastionLocationHosted},
+			{ID: "ic-1", Name: "lab0-edge", IP: "203.0.113.10", Location: aquaducttaas.BastionLocationInCluster},
+		}
+		Expect(k8sClient.Status().Update(ctx, taas)).To(Succeed())
+
+		dr := &weftv1alpha1.DNSRecord{
+			ObjectMeta: metav1.ObjectMeta{Name: "fanout-app", Namespace: ns.Name},
+			Spec: weftv1alpha1.DNSRecordSpec{
+				DomainName:      "fanout.example.com",
+				AquaductTaaSRef: corev1.LocalObjectReference{Name: taas.Name},
+			},
+		}
+		Expect(k8sClient.Create(ctx, dr)).To(Succeed())
+
+		api := &mockDomainClient{
+			PutFn: func(_ context.Context, _, name string, bastionIDs *[]string) (*aquaducttaas.Domain, error) {
+				return &aquaducttaas.Domain{
+					ID:         "99",
+					Name:       name,
+					BastionIDs: *bastionIDs,
+					IPs:        []string{"203.0.113.10", "5.78.28.244"},
+				}, nil
+			},
+			LookupFn: func(_ context.Context, _, _ string) ([]string, error) {
+				return []string{"5.78.28.244", "203.0.113.10"}, nil
+			},
+		}
+		r := &dnsrecord.DNSRecordReconciler{
+			Client:    k8sClient,
+			Scheme:    k8sClient.Scheme(),
+			APIClient: api,
+		}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Name: dr.Name, Namespace: ns.Name}}
+
+		_, err := r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(api.LastBastionIDs).NotTo(BeNil())
+		Expect(*api.LastBastionIDs).To(ConsistOf("hosted-1", "ic-1"))
+
+		var got weftv1alpha1.DNSRecord
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &got)).To(Succeed())
+		Expect(got.Status.ExpectedIPs).To(Equal([]string{"203.0.113.10", "5.78.28.244"}))
+		Expect(got.Status.ResolvedIPs).To(Equal([]string{"203.0.113.10", "5.78.28.244"}))
+	})
+})

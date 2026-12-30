@@ -165,12 +165,16 @@ func main() {
 	if !nodeProber {
 		setupLog.Info("Node prober disabled")
 	}
+	// AUTHZ_ENDPOINT overrides where the long-lived access token is exchanged
+	// for a short-lived JWT (default https://authz.aquaduct.dev).
+	taasAPIClient := aquaducttaas.NewHTTPAPIClient("", os.Getenv("AUTHZ_ENDPOINT"))
 	if err := (&weftserver.WeftServerReconciler{
 		Client:            mgr.GetClient(),
 		Scheme:            mgr.GetScheme(),
 		Clientset:         clientset,
 		WeftImage:         weftImage,
 		DisableNodeProber: !nodeProber,
+		BastionAPIClient:  taasAPIClient,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "WeftServer")
 		os.Exit(1)
@@ -205,9 +209,6 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "controller", "TunnelPool")
 		os.Exit(1)
 	}
-	// AUTHZ_ENDPOINT overrides where the long-lived access token is exchanged
-	// for a short-lived JWT (default https://authz.aquaduct.dev).
-	taasAPIClient := aquaducttaas.NewHTTPAPIClient("", os.Getenv("AUTHZ_ENDPOINT"))
 	if err := (&aquaducttaas.AquaductTaaSReconciler{
 		Client:    mgr.GetClient(),
 		Scheme:    mgr.GetScheme(),

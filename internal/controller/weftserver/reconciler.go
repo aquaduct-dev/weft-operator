@@ -44,6 +44,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	weftv1alpha1 "aquaduct.dev/weft-operator/api/v1alpha1"
+	"aquaduct.dev/weft-operator/internal/controller/aquaducttaas"
 	"aquaduct.dev/weft-operator/internal/resource"
 	weftclient "github.com/aquaduct-dev/weft/src/client"
 )
@@ -83,6 +84,16 @@ type WeftServerReconciler struct {
 	// DisableNodeProber skips the NodeProber, which otherwise makes a
 	// WeftServer for every node that can answer ACME challenges.
 	DisableNodeProber bool
+	// BastionAPIClient registers and heartbeats Internal WeftServers with
+	// aquaduct.dev when linked to an AquaductTaaS. Optional (nil disables
+	// in-cluster bastion registration).
+	BastionAPIClient aquaducttaas.InClusterBastionAPIClient
+	// PublicIPProbe optionally discovers the egress public IPv4 address when
+	// no explicit ExternalIP, annotation, LoadBalancer ingress, connectionString
+	// IP, or pinned Node ExternalIP is available.
+	PublicIPProbe func(ctx context.Context) (string, error)
+	// Now overrides time.Now in tests for deterministic heartbeat pacing.
+	Now func() time.Time
 
 	// weftClients keeps one logged-in client per connection string. Each
 	// weft client owns its own http.Transport, which keeps its keep-alive
@@ -128,6 +139,9 @@ func (r *WeftServerReconciler) forgetWeftClient(connStr string) {
 //+kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 //+kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=weft.aquaduct.dev,resources=aquaducttaases,verbs=get;list;watch
+//+kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
+//+kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -143,6 +157,14 @@ func (r *WeftServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err := r.Get(ctx, req.NamespacedName, &weftServer); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+
+	if !weftServer.DeletionTimestamp.IsZero() {
+		return r.handleInClusterDeletion(ctx, &weftServer)
+	}
+
+	// Snapshot status before any mutations (in-cluster registration or tunnel
+	// polling) so commitStatus detects every real change.
+	before := weftServer.Status.DeepCopy()
 
 	depName := weftServer.Name + "-server"
 	dep := &appsv1.Deployment{
@@ -262,7 +284,7 @@ func (r *WeftServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	})
 	if err != nil {
 		log.Error(err, "Failed to reconcile PVC")
-		return r.updateWeftServerStatus(ctx, &weftServer, err)
+		return r.updateWeftServerStatus(ctx, &weftServer, before, err)
 	}
 
 	// Reconcile Deployment
@@ -362,7 +384,7 @@ func (r *WeftServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	})
 	if err != nil {
 		log.Error(err, "Failed to reconcile Deployment")
-		return r.updateWeftServerStatus(ctx, &weftServer, err)
+		return r.updateWeftServerStatus(ctx, &weftServer, before, err)
 	}
 
 	// Reconcile Service
@@ -416,7 +438,7 @@ func (r *WeftServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	})
 	if err != nil {
 		log.Error(err, "Failed to reconcile Service")
-		return r.updateWeftServerStatus(ctx, &weftServer, err)
+		return r.updateWeftServerStatus(ctx, &weftServer, before, err)
 	}
 
 	// If external, we returned early in the old code, but here we might continue to updateStatus.
@@ -424,29 +446,31 @@ func (r *WeftServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// We should still update status.
 
 	if weftServer.Spec.Location == weftv1alpha1.WeftServerLocationExternal {
-		return r.updateWeftServerStatus(ctx, &weftServer, nil)
+		return r.updateWeftServerStatus(ctx, &weftServer, before, nil)
+	}
+
+	// Refresh Service so LoadBalancer ingress status is up-to-date for
+	// in-cluster public IP discovery.
+	var liveSvc *corev1.Service
+	if err := r.Get(ctx, client.ObjectKeyFromObject(svc), svc); err == nil {
+		liveSvc = svc
+	}
+	if err := r.reconcileInClusterRegistration(ctx, &weftServer, liveSvc); err != nil {
+		log.Error(err, "Failed to reconcile in-cluster bastion registration")
+		return ctrl.Result{}, err
 	}
 
 	// Get deployment status and update WeftServer status
-	// We re-fetch the deployment to get the latest status.
-	// Exists logic in resource.Resource fetched it into `dep` but `Update` might have changed it?
-	// `controllerutil.CreateOrUpdate` updates the object in place.
-	// But if it was deleted, `dep` might be stale or empty?
-	// If Location == Internal, we expect it to exist.
-
 	if err := r.Get(ctx, client.ObjectKeyFromObject(dep), dep); err != nil {
 		log.Error(err, "Failed to get deployment after creation/update")
-		return r.updateWeftServerStatus(ctx, &weftServer, err)
+		return r.updateWeftServerStatus(ctx, &weftServer, before, err)
 	}
 
-	return r.updateWeftServerStatus(ctx, &weftServer, nil)
+	return r.updateWeftServerStatus(ctx, &weftServer, before, nil)
 }
 
-func (r *WeftServerReconciler) updateWeftServerStatus(ctx context.Context, weftServer *weftv1alpha1.WeftServer, reconcileErr error) (ctrl.Result, error) {
+func (r *WeftServerReconciler) updateWeftServerStatus(ctx context.Context, weftServer *weftv1alpha1.WeftServer, before *weftv1alpha1.WeftServerStatus, reconcileErr error) (ctrl.Result, error) {
 	log := log.FromContext(ctx)
-
-	// Snapshot what we read so commitStatus can skip a no-op write.
-	before := weftServer.Status.DeepCopy()
 
 	// Set initial status conditions
 	if reconcileErr != nil {

@@ -50,6 +50,30 @@ type WeftServerSpec struct {
 
 	// CloudflareTokenSecretRef specifies the secret containing the Cloudflare API token.
 	CloudflareTokenSecretRef *corev1.SecretKeySelector `json:"cloudflareTokenSecretRef,omitempty"`
+
+	// AquaductTaaSRef optionally links an Internal WeftServer to an
+	// AquaductTaaS in the same namespace so the operator registers and
+	// heartbeats this in-cluster bastion's public IP with aquaduct.dev for
+	// Cloudflare DNS management without storing Cloudflare tokens in the
+	// cluster.
+	AquaductTaaSRef *corev1.LocalObjectReference `json:"aquaductTaaSRef,omitempty"`
+
+	// ExternalIP optionally specifies the explicit public IPv4 address for
+	// this Internal WeftServer when registering with aquaduct.dev. When
+	// unset, the operator discovers the public IP from the
+	// weft.aquaduct.dev/external-ip annotation, the server Service's
+	// LoadBalancer ingress, spec.connectionString, the pinned Node's
+	// ExternalIP, or an optional public-IP probe.
+	ExternalIP string `json:"externalIP,omitempty"`
+
+	// ExternalIPv6 optionally specifies an explicit public IPv6 address to
+	// advertise alongside ExternalIP when registering with aquaduct.dev.
+	ExternalIPv6 string `json:"externalIPv6,omitempty"`
+
+	// ClusterLabel optionally labels which cluster this Internal WeftServer
+	// belongs to when registered with aquaduct.dev. Falls back to the
+	// referenced AquaductTaaS's spec.clusterLabel when empty.
+	ClusterLabel string `json:"clusterLabel,omitempty"`
 }
 
 // TunnelStatus represents the status and metrics of a tunnel.
@@ -68,6 +92,23 @@ type WeftServerStatus struct {
 	// Conditions represent the latest available observations of the WeftServer's current state.
 	// +operator-sdk:channel-and-version-overrides:enable-channel=alpha,v1beta1=beta
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// BastionID is the stable bastion identifier assigned by aquaduct.dev
+	// when this Internal WeftServer is registered via an AquaductTaaS.
+	// DNSRecord resources can target this bastion via spec.targetBastionIDs.
+	BastionID string `json:"bastionID,omitempty"`
+
+	// RegisteredIP is the public IPv4 address most recently heartbeated to
+	// aquaduct.dev for this in-cluster bastion.
+	RegisteredIP string `json:"registeredIP,omitempty"`
+
+	// RegisteredIPv6 is the public IPv6 address most recently heartbeated
+	// to aquaduct.dev for this in-cluster bastion.
+	RegisteredIPv6 string `json:"registeredIPv6,omitempty"`
+
+	// LastHeartbeatTime is when this Internal WeftServer last successfully
+	// registered or heartbeated with aquaduct.dev.
+	LastHeartbeatTime *metav1.Time `json:"lastHeartbeatTime,omitempty"`
 }
 
 //+kubebuilder:object:root=true
