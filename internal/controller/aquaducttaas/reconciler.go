@@ -251,32 +251,34 @@ func (r *AquaductTaaSReconciler) readToken(ctx context.Context, taas *weftv1alph
 func (r *AquaductTaaSReconciler) syncWeftServers(ctx context.Context, taas *weftv1alpha1.AquaductTaaS, servers []ExternalServer) ([]string, error) {
 	log := log.FromContext(ctx)
 	desired := make(map[string]ExternalServer, len(servers))
-	for _, s := range servers {
-		if s.Name == "" {
-			return nil, fmt.Errorf("aquaduct.dev returned a server with empty name")
+	if taas.Spec.ShouldSyncHostedServers() {
+		for _, s := range servers {
+			if s.Name == "" {
+				return nil, fmt.Errorf("aquaduct.dev returned a server with empty name")
+			}
+			if s.ID == "" {
+				return nil, fmt.Errorf("aquaduct.dev returned server %q with empty id", s.Name)
+			}
+			// Suspended or no-IP bastions have no usable address; mirroring
+			// them would write a connection string like "weft://<sec>@:9092"
+			// that the WeftServer reconciler and tunnel pods can't dial. The
+			// bastion still surfaces on AquaductTaaS.status.bastions for
+			// downstream reconcilers (DNSRecord already filters the same way).
+			// In-cluster bastions already run inside a cluster as Internal
+			// WeftServers; never mirror them as External WeftServers (nor suspend
+			// them on AquaductTaaS deletion). They still appear in
+			// AquaductTaaS.status.bastions for DNSRecord fan-out and targeting.
+			if s.Location == BastionLocationInCluster {
+				continue
+			}
+			if s.Suspended || s.IP == "" {
+				continue
+			}
+			if _, dup := desired[s.Name]; dup {
+				return nil, fmt.Errorf("aquaduct.dev returned duplicate server name %q", s.Name)
+			}
+			desired[s.Name] = s
 		}
-		if s.ID == "" {
-			return nil, fmt.Errorf("aquaduct.dev returned server %q with empty id", s.Name)
-		}
-		// Suspended or no-IP bastions have no usable address; mirroring
-		// them would write a connection string like "weft://<sec>@:9092"
-		// that the WeftServer reconciler and tunnel pods can't dial. The
-		// bastion still surfaces on AquaductTaaS.status.bastions for
-		// downstream reconcilers (DNSRecord already filters the same way).
-		// In-cluster bastions already run inside a cluster as Internal
-		// WeftServers; never mirror them as External WeftServers (nor suspend
-		// them on AquaductTaaS deletion). They still appear in
-		// AquaductTaaS.status.bastions for DNSRecord fan-out and targeting.
-		if s.Location == BastionLocationInCluster {
-			continue
-		}
-		if s.Suspended || s.IP == "" {
-			continue
-		}
-		if _, dup := desired[s.Name]; dup {
-			return nil, fmt.Errorf("aquaduct.dev returned duplicate server name %q", s.Name)
-		}
-		desired[s.Name] = s
 	}
 
 	for _, s := range servers {
@@ -395,31 +397,38 @@ func (r *AquaductTaaSReconciler) handleDeletion(ctx context.Context, taas *weftv
 		return ctrl.Result{RequeueAfter: errorRetry}, nil
 	}
 
-	// Step 2: suspend bastions.
-	var owned weftv1alpha1.WeftServerList
-	if err := r.List(ctx, &owned,
-		client.InNamespace(taas.Namespace),
-		client.MatchingLabels{ownerLabel: taas.Name},
-	); err != nil {
-		return r.failure(ctx, taas, "SyncError", fmt.Sprintf("list owned WeftServers: %s", err))
-	}
+	// Step 2: suspend mirrored cloud-hosted bastions (only when this TaaS
+	// manages hosted servers — never suspend shared hosted bastions when
+	// syncHostedServers=false).
+	if taas.Spec.ShouldSyncHostedServers() {
+		var owned weftv1alpha1.WeftServerList
+		if err := r.List(ctx, &owned,
+			client.InNamespace(taas.Namespace),
+			client.MatchingLabels{ownerLabel: taas.Name},
+		); err != nil {
+			return r.failure(ctx, taas, "SyncError", fmt.Sprintf("list owned WeftServers: %s", err))
+		}
 
-	for i := range owned.Items {
-		ws := &owned.Items[i]
-		id := ws.Annotations[bastionIDAnnotation]
-		if id == "" {
-			// Mirrored WeftServers always carry this annotation. Missing it
-			// means either a hand-crafted object slipped into our label
-			// namespace or the annotation was stripped — either way we can't
-			// identify the bastion to suspend, so surface the error.
-			return r.failure(ctx, taas, "SuspendError",
-				fmt.Sprintf("WeftServer %q is missing the %s annotation; cannot suspend", ws.Name, bastionIDAnnotation))
+		for i := range owned.Items {
+			ws := &owned.Items[i]
+			if ws.Spec.Location != weftv1alpha1.WeftServerLocationExternal {
+				continue
+			}
+			id := ws.Annotations[bastionIDAnnotation]
+			if id == "" {
+				// Mirrored WeftServers always carry this annotation. Missing it
+				// means either a hand-crafted object slipped into our label
+				// namespace or the annotation was stripped — either way we can't
+				// identify the bastion to suspend, so surface the error.
+				return r.failure(ctx, taas, "SuspendError",
+					fmt.Sprintf("WeftServer %q is missing the %s annotation; cannot suspend", ws.Name, bastionIDAnnotation))
+			}
+			if err := r.APIClient.SuspendServer(ctx, token, id); err != nil {
+				log.Error(err, "Failed to suspend bastion", "name", ws.Name, "id", id)
+				return r.failure(ctx, taas, "SuspendError", fmt.Sprintf("suspend %q (id=%s): %s", ws.Name, id, err))
+			}
+			log.Info("Suspended bastion on aquaduct.dev", "name", ws.Name, "id", id)
 		}
-		if err := r.APIClient.SuspendServer(ctx, token, id); err != nil {
-			log.Error(err, "Failed to suspend bastion", "name", ws.Name, "id", id)
-			return r.failure(ctx, taas, "SuspendError", fmt.Sprintf("suspend %q (id=%s): %s", ws.Name, id, err))
-		}
-		log.Info("Suspended bastion on aquaduct.dev", "name", ws.Name, "id", id)
 	}
 
 	// Step 3: release the secret finalizer (if no other AquaductTaaS still

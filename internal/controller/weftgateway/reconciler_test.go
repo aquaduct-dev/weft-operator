@@ -13,6 +13,7 @@ import (
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	weftv1alpha1 "aquaduct.dev/weft-operator/api/v1alpha1"
+	"aquaduct.dev/weft-operator/internal/controller/aquaducttaas"
 	weftgateway "aquaduct.dev/weft-operator/internal/controller/weftgateway"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 	gatewayv1alpha2 "sigs.k8s.io/gateway-api/apis/v1alpha2"
@@ -272,7 +273,7 @@ var _ = Describe("WeftGateway Controller", func() {
 		It("Should use https in DstURL for HTTPS listeners", func(ctx context.Context) {
 			// Use a fake client to bypass CRD validation for HTTPS listener TLS requirements
 			fakeScheme := k8sClient.Scheme()
-			
+
 			gwClass := &gatewayv1.GatewayClass{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "weft-gateway-class-https-fake",
@@ -281,7 +282,7 @@ var _ = Describe("WeftGateway Controller", func() {
 					ControllerName: weftgateway.ControllerName,
 				},
 			}
-			
+
 			gwName := "my-gateway-https-fake"
 			hostname := gatewayv1.Hostname("secure.example.com")
 			gateway := &gatewayv1.Gateway{
@@ -348,7 +349,7 @@ var _ = Describe("WeftGateway Controller", func() {
 					},
 				},
 			}
-			
+
 			// Use fakeclient which doesn't validate CRD schemas
 			fakeClient := fakeclient.NewClientBuilder().
 				WithScheme(fakeScheme).
@@ -874,6 +875,168 @@ var _ = Describe("WeftGateway Controller", func() {
 			})).To(Succeed())
 			Expect(records.Items).To(BeEmpty(),
 				"L4 hostname with no eligible bastion must not produce a DNSRecord (would silently fan-out wrong)")
+		})
+
+		It("Should pin Gateway DNSRecords to local in-cluster BastionID across reconciles when targetLocalInClusterBastions is true", func(ctx context.Context) {
+			fakeScheme := k8sClient.Scheme()
+			taasNS := "weft-system-local-pin-test"
+			taas := &weftv1alpha1.AquaductTaaS{
+				ObjectMeta: metav1.ObjectMeta{Name: "main", Namespace: taasNS},
+				Spec: weftv1alpha1.AquaductTaaSSpec{
+					RegisterInternalServers:      true,
+					TargetLocalInClusterBastions: true,
+				},
+				Status: weftv1alpha1.AquaductTaaSStatus{
+					Bastions: []weftv1alpha1.BastionInfo{
+						{ID: "hosted-lab0", IP: "5.78.28.244", Location: aquaducttaas.BastionLocationHosted},
+						{ID: "ic-atlas", IP: "64.98.1.168", Location: aquaducttaas.BastionLocationInCluster},
+					},
+					LastSyncTime: ptrTo(metav1.Now()),
+				},
+			}
+			localWS := &weftv1alpha1.WeftServer{
+				ObjectMeta: metav1.ObjectMeta{Name: "node-atlas", Namespace: taasNS},
+				Spec: weftv1alpha1.WeftServerSpec{
+					Location: weftv1alpha1.WeftServerLocationInternal,
+				},
+				Status: weftv1alpha1.WeftServerStatus{
+					BastionID: "ic-atlas",
+				},
+			}
+			gwClass := &gatewayv1.GatewayClass{
+				ObjectMeta: metav1.ObjectMeta{Name: "weft-gateway-class-local-pin"},
+				Spec:       gatewayv1.GatewayClassSpec{ControllerName: weftgateway.ControllerName},
+			}
+			httpsHost := gatewayv1.Hostname("aperture.brahma-s.dev")
+			tcpHost := gatewayv1.Hostname("tcp.brahma-s.dev")
+			gateway := &gatewayv1.Gateway{
+				ObjectMeta: metav1.ObjectMeta{Name: "gw-local-pin", Namespace: "default"},
+				Spec: gatewayv1.GatewaySpec{
+					GatewayClassName: gatewayv1.ObjectName(gwClass.Name),
+					Listeners: []gatewayv1.Listener{
+						{Name: "https", Port: 443, Protocol: gatewayv1.HTTPSProtocolType, Hostname: &httpsHost},
+						{Name: "tcp", Port: 9000, Protocol: gatewayv1.TCPProtocolType, Hostname: &tcpHost},
+					},
+				},
+			}
+
+			fakeClient := fakeclient.NewClientBuilder().
+				WithScheme(fakeScheme).
+				WithObjects(gwClass, gateway, taas, localWS).
+				WithStatusSubresource(gwClass, gateway, taas, localWS).
+				Build()
+
+			r := &weftgateway.WeftGatewayReconciler{Client: fakeClient, Scheme: fakeScheme}
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Name: gateway.Name, Namespace: gateway.Namespace}}
+
+			_, err := r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+
+			var records weftv1alpha1.DNSRecordList
+			Expect(fakeClient.List(ctx, &records, client.InNamespace(taasNS), client.MatchingLabels{
+				"weft.aquaduct.dev/gateway-name": gateway.Name,
+			})).To(Succeed())
+			Expect(records.Items).To(HaveLen(2))
+			for _, rec := range records.Items {
+				Expect(rec.Spec.TargetBastionIDs).To(Equal([]string{"ic-atlas"}),
+					"record %s should stay pinned to ic-atlas", rec.Spec.DomainName)
+			}
+		})
+
+		It("Should defer DNSRecord creation when targetLocalInClusterBastions is true and no local BastionID is registered yet", func(ctx context.Context) {
+			fakeScheme := k8sClient.Scheme()
+			taasNS := "weft-system-local-defer-test"
+			taas := &weftv1alpha1.AquaductTaaS{
+				ObjectMeta: metav1.ObjectMeta{Name: "main", Namespace: taasNS},
+				Spec: weftv1alpha1.AquaductTaaSSpec{
+					RegisterInternalServers:      true,
+					TargetLocalInClusterBastions: true,
+				},
+				Status: weftv1alpha1.AquaductTaaSStatus{
+					Bastions: []weftv1alpha1.BastionInfo{
+						{ID: "hosted-lab0", IP: "5.78.28.244", Location: aquaducttaas.BastionLocationHosted},
+					},
+					LastSyncTime: ptrTo(metav1.Now()),
+				},
+			}
+			gwClass := &gatewayv1.GatewayClass{
+				ObjectMeta: metav1.ObjectMeta{Name: "weft-gateway-class-local-defer"},
+				Spec:       gatewayv1.GatewayClassSpec{ControllerName: weftgateway.ControllerName},
+			}
+			httpsHost := gatewayv1.Hostname("defer.brahma-s.dev")
+			gateway := &gatewayv1.Gateway{
+				ObjectMeta: metav1.ObjectMeta{Name: "gw-local-defer", Namespace: "default"},
+				Spec: gatewayv1.GatewaySpec{
+					GatewayClassName: gatewayv1.ObjectName(gwClass.Name),
+					Listeners: []gatewayv1.Listener{
+						{Name: "https", Port: 443, Protocol: gatewayv1.HTTPSProtocolType, Hostname: &httpsHost},
+					},
+				},
+			}
+
+			fakeClient := fakeclient.NewClientBuilder().
+				WithScheme(fakeScheme).
+				WithObjects(gwClass, gateway, taas).
+				WithStatusSubresource(gwClass, gateway, taas).
+				Build()
+
+			r := &weftgateway.WeftGatewayReconciler{Client: fakeClient, Scheme: fakeScheme}
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: gateway.Name, Namespace: gateway.Namespace}})
+			Expect(err).NotTo(HaveOccurred())
+
+			var records weftv1alpha1.DNSRecordList
+			Expect(fakeClient.List(ctx, &records, client.InNamespace(taasNS), client.MatchingLabels{
+				"weft.aquaduct.dev/gateway-name": gateway.Name,
+			})).To(Succeed())
+			Expect(records.Items).To(BeEmpty(), "must not fall back to hosted fan-out while waiting for local BastionID")
+		})
+
+		It("Should exclude in-cluster bastions from L4 picking when targetLocalInClusterBastions is false", func(ctx context.Context) {
+			fakeScheme := k8sClient.Scheme()
+			taasNS := "weft-system-l4-hosted-only"
+			taas := &weftv1alpha1.AquaductTaaS{
+				ObjectMeta: metav1.ObjectMeta{Name: "main", Namespace: taasNS},
+				Status: weftv1alpha1.AquaductTaaSStatus{
+					Bastions: []weftv1alpha1.BastionInfo{
+						{ID: "hosted-lab0", IP: "5.78.28.244", Location: aquaducttaas.BastionLocationHosted},
+						{ID: "ic-other-cluster", IP: "64.98.1.168", Location: aquaducttaas.BastionLocationInCluster},
+					},
+					LastSyncTime: ptrTo(metav1.Now()),
+				},
+			}
+			gwClass := &gatewayv1.GatewayClass{
+				ObjectMeta: metav1.ObjectMeta{Name: "weft-gateway-class-l4-hosted-only"},
+				Spec:       gatewayv1.GatewayClassSpec{ControllerName: weftgateway.ControllerName},
+			}
+			tcpHost := gatewayv1.Hostname("ssh.lab0.us")
+			gateway := &gatewayv1.Gateway{
+				ObjectMeta: metav1.ObjectMeta{Name: "gw-l4-hosted-only", Namespace: "default"},
+				Spec: gatewayv1.GatewaySpec{
+					GatewayClassName: gatewayv1.ObjectName(gwClass.Name),
+					Listeners: []gatewayv1.Listener{
+						{Name: "ssh", Port: 22, Protocol: gatewayv1.TCPProtocolType, Hostname: &tcpHost},
+					},
+				},
+			}
+
+			fakeClient := fakeclient.NewClientBuilder().
+				WithScheme(fakeScheme).
+				WithObjects(gwClass, gateway, taas).
+				WithStatusSubresource(gwClass, gateway, taas).
+				Build()
+
+			r := &weftgateway.WeftGatewayReconciler{Client: fakeClient, Scheme: fakeScheme}
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: gateway.Name, Namespace: gateway.Namespace}})
+			Expect(err).NotTo(HaveOccurred())
+
+			var records weftv1alpha1.DNSRecordList
+			Expect(fakeClient.List(ctx, &records, client.InNamespace(taasNS), client.MatchingLabels{
+				"weft.aquaduct.dev/gateway-name": gateway.Name,
+			})).To(Succeed())
+			Expect(records.Items).To(HaveLen(1))
+			Expect(records.Items[0].Spec.TargetBastionIDs).To(Equal([]string{"hosted-lab0"}))
 		})
 	})
 })

@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	weftv1alpha1 "aquaduct.dev/weft-operator/api/v1alpha1"
+	"aquaduct.dev/weft-operator/internal/controller/aquaducttaas"
 	"aquaduct.dev/weft-operator/internal/resource"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 	gatewayv1alpha2 "sigs.k8s.io/gateway-api/apis/v1alpha2"
@@ -83,6 +84,7 @@ var OptionalRouteKinds = []string{"TCPRoute", "TLSRoute", "UDPRoute"}
 
 //+kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get;list;watch;update;patch
 //+kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways/status,verbs=get;update;patch
+//+kubebuilder:rbac:groups=weft.aquaduct.dev,resources=weftservers,verbs=get;list;watch
 //+kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways/finalizers,verbs=update
 //+kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gatewayclasses,verbs=get;list;watch
 //+kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gatewayclasses/status,verbs=get;update;patch
@@ -564,34 +566,75 @@ func (r *WeftGatewayReconciler) reconcileDNSRecords(ctx context.Context, gateway
 		return nil
 	}
 
+	var localBastionIDs []string
+	var localBastionSet map[string]bool
+	if taas.Spec.TargetLocalInClusterBastions {
+		var err error
+		localBastionIDs, err = r.localInClusterBastionIDs(ctx, taas)
+		if err != nil {
+			return err
+		}
+		if len(localBastionIDs) == 0 {
+			// Defer DNSRecord stamping until at least one local Internal
+			// WeftServer has registered its BastionID; writing nil here
+			// would silently fall back to hosted bastion fan-out. The
+			// WeftServer watch re-enqueues this Gateway once registered.
+			log.Info("Deferring Gateway DNSRecords: targetLocalInClusterBastions is enabled but no local Internal WeftServer has a registered BastionID yet",
+				"gateway", gateway.Name, "taas", taas.Name)
+			return nil
+		}
+		localBastionSet = make(map[string]bool, len(localBastionIDs))
+		for _, id := range localBastionIDs {
+			localBastionSet[id] = true
+		}
+	}
+
 	specs := classifyListenerHostnames(gateway)
 	expected := make(map[string]bool, len(specs))
 
 	for _, hs := range specs {
-		// L7 hostnames (HTTP/HTTPS/TLS) keep the "fan to all" default —
-		// nil TargetBastionIDs lets every non-suspended bastion serve
-		// the hostname, since L7 demuxes by Host header / SNI. L4
-		// hostnames (any TCP/UDP listener) get pinned to a single
-		// bastion: an L4 listener owns its bastion's port exclusively,
-		// so multi-bastion fan-out would either waste port slots on
-		// every other bastion or collide with sibling tunnels.
+		// L7 hostnames (HTTP/HTTPS/TLS) keep the "fan to all hosted" default
+		// unless the TaaS has targetLocalInClusterBastions enabled (in which
+		// case we pin to the cluster's registered in-cluster bastion IDs).
+		// L4 hostnames (any TCP/UDP listener) get pinned to a single bastion:
+		// an L4 listener owns its bastion's port exclusively, so multi-bastion
+		// fan-out would either waste port slots or collide with sibling tunnels.
 		var targetBastionIDs []string
 		if hs.L4 {
-			id := pickL4Bastion(taas.Status.Bastions, gateway, hs.Hostname)
+			candidates := taas.Status.Bastions
+			if taas.Spec.TargetLocalInClusterBastions {
+				filtered := make([]weftv1alpha1.BastionInfo, 0, len(localBastionIDs))
+				for _, b := range taas.Status.Bastions {
+					if localBastionSet[b.ID] {
+						filtered = append(filtered, b)
+					}
+				}
+				candidates = filtered
+			} else {
+				filtered := make([]weftv1alpha1.BastionInfo, 0, len(taas.Status.Bastions))
+				for _, b := range taas.Status.Bastions {
+					if b.Location != aquaducttaas.BastionLocationInCluster {
+						filtered = append(filtered, b)
+					}
+				}
+				candidates = filtered
+			}
+			id := pickL4Bastion(candidates, gateway, hs.Hostname)
 			if id == "" {
 				// No eligible bastion → don't stamp a record at all.
 				// We can't write an "explicit empty set" because
 				// omitempty on TargetBastionIDs collapses []vs nil
 				// after a round-trip, which would silently degrade to
 				// "fan to all" — exactly the wrong behavior for L4.
-				// The AquaductTaaS watch re-enqueues this Gateway when
-				// the bastion list changes, so the record materializes
-				// as soon as a bastion is eligible.
+				// The AquaductTaaS/WeftServer watches re-enqueue this Gateway
+				// when a bastion becomes eligible.
 				log.Info("Skipping DNSRecord for L4 hostname: no eligible bastion in TaaS",
 					"hostname", hs.Hostname, "gateway", gateway.Name)
 				continue
 			}
 			targetBastionIDs = []string{id}
+		} else if taas.Spec.TargetLocalInClusterBastions {
+			targetBastionIDs = append([]string(nil), localBastionIDs...)
 		}
 
 		recordName := dnsRecordName(gateway, hs.Hostname)
@@ -684,6 +727,41 @@ func (r *WeftGatewayReconciler) cleanupDNSRecords(ctx context.Context, gateway *
 		}
 	}
 	return nil
+}
+
+// localInClusterBastionIDs returns the sorted BastionIDs of non-deleted
+// Internal WeftServers in taas.Namespace that are registered with taas.
+func (r *WeftGatewayReconciler) localInClusterBastionIDs(ctx context.Context, taas *weftv1alpha1.AquaductTaaS) ([]string, error) {
+	var servers weftv1alpha1.WeftServerList
+	if err := r.List(ctx, &servers, client.InNamespace(taas.Namespace)); err != nil {
+		return nil, fmt.Errorf("list WeftServers in %s: %w", taas.Namespace, err)
+	}
+	seen := make(map[string]bool)
+	ids := make([]string, 0)
+	for i := range servers.Items {
+		ws := &servers.Items[i]
+		if !ws.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if ws.Spec.Location == weftv1alpha1.WeftServerLocationExternal {
+			continue
+		}
+		linked := false
+		if ws.Spec.AquaductTaaSRef != nil && ws.Spec.AquaductTaaSRef.Name != "" {
+			linked = ws.Spec.AquaductTaaSRef.Name == taas.Name
+		} else if taas.Spec.RegisterInternalServers {
+			linked = true
+		}
+		if !linked || ws.Status.BastionID == "" {
+			continue
+		}
+		if !seen[ws.Status.BastionID] {
+			seen[ws.Status.BastionID] = true
+			ids = append(ids, ws.Status.BastionID)
+		}
+	}
+	sort.Strings(ids)
+	return ids, nil
 }
 
 // findSingletonTaaS returns the cluster's unique AquaductTaaS, or
@@ -958,6 +1036,10 @@ func (r *WeftGatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(
 			&weftv1alpha1.AquaductTaaS{},
 			handler.EnqueueRequestsFromMapFunc(r.findGatewaysForAquaductTaaS),
+		).
+		Watches(
+			&weftv1alpha1.WeftServer{},
+			handler.EnqueueRequestsFromMapFunc(r.findGatewaysForAquaductTaaS),
 		)
 	if !r.MissingRouteKinds["TCPRoute"] {
 		b = b.Watches(&gatewayv1alpha2.TCPRoute{}, handler.EnqueueRequestsFromMapFunc(r.findGatewaysForTCPRoute))
@@ -1136,7 +1218,10 @@ func (r *WeftGatewayReconciler) createOrUpdateTunnel(
 	targetServers []string,
 	gateway *gatewayv1.Gateway,
 	routeName string,
-	log interface{ Info(msg string, keysAndValues ...any); Error(err error, msg string, keysAndValues ...any) },
+	log interface {
+		Info(msg string, keysAndValues ...any)
+		Error(err error, msg string, keysAndValues ...any)
+	},
 ) error {
 	tunnel := &weftv1alpha1.WeftTunnel{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1175,9 +1260,9 @@ func (r *WeftGatewayReconciler) createOrUpdateTunnel(
 // into the URL-fragment syntax weft tunnels use to rewrite headers on
 // forwarded requests (see weft README "Header Modifiers"):
 //
-//	  set:    name -> name=value
-//	  add:    name -> name=+value     (only set if header is absent)
-//	  remove: name -> name=!del
+//	set:    name -> name=value
+//	add:    name -> name=+value     (only set if header is absent)
+//	remove: name -> name=!del
 //
 // Other filter types (RequestRedirect, URLRewrite, etc.) are not yet
 // translated; weft has no equivalent for most of them. Returns "" when

@@ -13,6 +13,7 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//api/v1alpha1",
+        "//internal/controller/aquaducttaas",
         "//internal/resource",
         "@io_k8s_apimachinery//pkg/api/errors",
         "@io_k8s_apimachinery//pkg/api/meta",
@@ -51,6 +52,7 @@ go_test(
     },
     deps = [
         "//api/v1alpha1",
+        "//internal/controller/aquaducttaas",
         "@com_github_onsi_ginkgo_v2//:ginkgo",
         "@com_github_onsi_gomega//:gomega",
         "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",

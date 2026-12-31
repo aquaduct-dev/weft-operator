@@ -389,8 +389,11 @@ func selectBastions(bastions []weftv1alpha1.BastionInfo, targetIDs []string) (ip
 		byID[b.ID] = b
 	}
 	if len(targetIDs) == 0 {
+		// Empty targetBastionIDs fans out to hosted bastions only; in-cluster
+		// bastions are opt-in via explicit targetBastionIDs (matching the
+		// server-side aquaduct.dev default fan-out rule).
 		for _, b := range bastions {
-			if b.Suspended || b.IP == "" {
+			if b.Suspended || b.IP == "" || b.Location == aquaducttaas.BastionLocationInCluster {
 				continue
 			}
 			ips = append(ips, b.IP)

@@ -322,7 +322,7 @@ func (c *HTTPAPIClient) authedRequest(
 
 func (c *HTTPAPIClient) ListExternalServers(ctx context.Context, token string) ([]ExternalServer, error) {
 	resp, err := c.authedRequest(ctx, token, func(jwt string) (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint(ctx)+apiBasePath+"/bastion", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint(ctx)+apiBasePath+"/bastion?include_incluster=true", nil)
 		if err != nil {
 			return nil, err
 		}

@@ -50,6 +50,31 @@ type AquaductTaaSSpec struct {
 	// ClusterLabel optionally identifies this cluster when registering
 	// in-cluster bastions with aquaduct.dev.
 	ClusterLabel string `json:"clusterLabel,omitempty"`
+
+	// SyncHostedServers controls whether cloud-hosted bastions from
+	// aquaduct.dev are mirrored as External WeftServer objects in this
+	// cluster. Defaults to true when unset. Set to false on clusters that
+	// serve traffic exclusively through local Internal WeftServers and use
+	// aquaduct.dev only for Cloudflare DNS/DDNS management (so tunnels do
+	// not attach to remote hosted bastions and deleting this AquaductTaaS
+	// does not suspend hosted bastions shared with other clusters).
+	SyncHostedServers *bool `json:"syncHostedServers,omitempty"`
+
+	// TargetLocalInClusterBastions, when true, causes Gateway-managed
+	// DNSRecord objects created for this AquaductTaaS to pin
+	// spec.targetBastionIDs to the registered BastionID(s) of local
+	// Internal WeftServer objects in this namespace instead of leaving
+	// targetBastionIDs empty (which fans out to hosted bastions). When
+	// enabled and no local Internal WeftServer has registered a BastionID
+	// yet, Gateway DNSRecord creation is deferred rather than falling back
+	// to hosted fan-out.
+	TargetLocalInClusterBastions bool `json:"targetLocalInClusterBastions,omitempty"`
+}
+
+// ShouldSyncHostedServers reports whether this AquaductTaaS should mirror
+// cloud-hosted bastions as External WeftServer objects (default true).
+func (s *AquaductTaaSSpec) ShouldSyncHostedServers() bool {
+	return s.SyncHostedServers == nil || *s.SyncHostedServers
 }
 
 // BastionInfo is a snapshot of one of the caller's bastions as

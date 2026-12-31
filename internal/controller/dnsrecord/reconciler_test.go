@@ -1013,7 +1013,7 @@ var _ = Describe("DNSRecord targeting in-cluster bastions", func() {
 		Expect(got.Status.ResolvedIPs).To(Equal([]string{"198.51.100.55"}))
 	})
 
-	It("fans out across both hosted and in-cluster bastions when targetBastionIDs is empty", func() {
+	It("fans out to hosted bastions only when targetBastionIDs is empty (in-cluster is opt-in)", func() {
 		ctx := context.Background()
 		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "dr-mix-"}}
 		Expect(k8sClient.Create(ctx, ns)).To(Succeed())
@@ -1058,11 +1058,11 @@ var _ = Describe("DNSRecord targeting in-cluster bastions", func() {
 					ID:         "99",
 					Name:       name,
 					BastionIDs: *bastionIDs,
-					IPs:        []string{"203.0.113.10", "5.78.28.244"},
+					IPs:        []string{"5.78.28.244"},
 				}, nil
 			},
 			LookupFn: func(_ context.Context, _, _ string) ([]string, error) {
-				return []string{"5.78.28.244", "203.0.113.10"}, nil
+				return []string{"5.78.28.244"}, nil
 			},
 		}
 		r := &dnsrecord.DNSRecordReconciler{
@@ -1078,11 +1078,11 @@ var _ = Describe("DNSRecord targeting in-cluster bastions", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		Expect(api.LastBastionIDs).NotTo(BeNil())
-		Expect(*api.LastBastionIDs).To(ConsistOf("hosted-1", "ic-1"))
+		Expect(*api.LastBastionIDs).To(ConsistOf("hosted-1"))
 
 		var got weftv1alpha1.DNSRecord
 		Expect(k8sClient.Get(ctx, req.NamespacedName, &got)).To(Succeed())
-		Expect(got.Status.ExpectedIPs).To(Equal([]string{"203.0.113.10", "5.78.28.244"}))
-		Expect(got.Status.ResolvedIPs).To(Equal([]string{"203.0.113.10", "5.78.28.244"}))
+		Expect(got.Status.ExpectedIPs).To(Equal([]string{"5.78.28.244"}))
+		Expect(got.Status.ResolvedIPs).To(Equal([]string{"5.78.28.244"}))
 	})
 })
